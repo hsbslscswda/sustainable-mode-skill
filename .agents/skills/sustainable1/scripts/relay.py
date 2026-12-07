@@ -54,6 +54,9 @@ def step(db, verb, *args, wake=None, now=None):
             mode TEXT NOT NULL CHECK(mode IN ('team','solo')),
             paused INTEGER NOT NULL CHECK(paused IN (0,1)),
             pause_reason TEXT)""")
+        columns = {row["name"] for row in con.execute("PRAGMA table_info(slot)")}
+        if "checkpoint" not in columns:
+            con.execute("ALTER TABLE slot ADD COLUMN checkpoint TEXT")
         con.execute("INSERT OR IGNORE INTO slot(slot,state) VALUES (1,'idle')")
         con.execute("INSERT OR IGNORE INTO control(slot,mode,paused) VALUES (1,'team',0)")
         control = dict(con.execute("SELECT mode,paused,pause_reason FROM control WHERE slot=1").fetchone())
@@ -66,6 +69,7 @@ def step(db, verb, *args, wake=None, now=None):
         nonempty(*args)
         if control["mode"] == "solo":
             require(current["owner"] in (None, "primary"), "foreign owner in solo ledger")
+        require(wake is None or verb == "claim", "--wake applies only to claim")
         if control["paused"]:
             require(verb in ("status", "pause", "unpause", "submit", "block"),
                     "paused; resume only after an explicit user instruction")
@@ -114,7 +118,7 @@ def step(db, verb, *args, wake=None, now=None):
                 if control["mode"] == "solo":
                     require(owner == "primary", "solo mode permits only the primary executor")
                 changes.update(task=nxt, owner=owner, state="queued", wake=tag, token=None,
-                               expires=None, evidence=None, note=None)
+                               expires=None, evidence=None, checkpoint=None, note=None)
         elif verb == "bind":
             tag, actual = args
             pending(tag)
@@ -141,13 +145,17 @@ def step(db, verb, *args, wake=None, now=None):
                         "stale or superseded wake")
             result_only["consumed_wake"] = current["wake"]
             changes.update(state="working", wake=None, token=worker + ":" + uuid.uuid4().hex,
-                           expires=now + 900, note=None)
-        elif verb in ("beat", "submit", "block"):
+                           expires=now + 900)
+        elif verb in ("beat", "checkpoint", "submit", "block"):
             require(state == "working" and current["token"] == args[0], "stale or foreign worker")
             require(now < current["expires"], "expired lease; verify quiescence before recovery")
             if verb == "beat":
                 (token,) = args
                 changes.update(expires=now + 900)
+            elif verb == "checkpoint":
+                token, checkpoint = args
+                # Saving progress neither renews ownership nor marks the task accepted.
+                changes.update(checkpoint=checkpoint)
             elif verb == "submit":
                 token, evidence = args
                 changes.update(state="review", evidence=evidence, expires=None, token=None)
@@ -172,6 +180,7 @@ def step(db, verb, *args, wake=None, now=None):
             # Store transition details and evidence, but not the live worker token.
             payload = dict(previous_task=task, previous_evidence=current["evidence"],
                            previous_note=current["note"], observed_wake=wake,
+                           previous_checkpoint=current["checkpoint"],
                            changes={k: v for k, v in changes.items() if k != "token"})
             if control_changes:
                 payload["control"] = control_changes
